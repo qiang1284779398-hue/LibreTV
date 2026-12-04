@@ -1,291 +1,231 @@
 package com.gravitypocket
 
+import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.ArrowUpward
+import androidx.compose.material.icons.filled.Code
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import com.google.ai.edge.litertlm.Backend
+import com.google.ai.edge.litertlm.Conversation
+import com.google.ai.edge.litertlm.ConversationConfig
+import com.google.ai.edge.litertlm.Engine
+import com.google.ai.edge.litertlm.EngineConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import org.json.JSONArray
-import org.json.JSONObject
-import java.io.BufferedReader
-import java.io.BufferedWriter
-import java.net.Socket
-import java.util.concurrent.CompletableFuture
-import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicInteger
+import java.io.File
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContent { GravityPocketScreen() }
+        setContent { GravityPocketApp() }
     }
 }
 
-private data class FeedItem(
-    val title: String,
-    val body: String,
-    val permissionId: Int? = null,
-    val permissionOptions: List<Pair<String, String>> = emptyList()
-)
-
-private class AcpClient(
-    private val onFeed: (FeedItem) -> Unit,
-    private val onState: (String) -> Unit
-) {
-    private var socket: Socket? = null
-    private var writer: BufferedWriter? = null
-    private val readerThread: Thread?
-    private val sequence = AtomicInteger(1)
-    private val pending = ConcurrentHashMap<Int, CompletableFuture<JSONObject>>()
-    @Volatile var sessionId: String? = null
-        private set
-
-    init {
-        readerThread = null
-    }
-
-    fun connect(host: String, port: Int, token: String) {
-        val s = Socket(host, port)
-        s.tcpNoDelay = true
-        socket = s
-        val out = s.getOutputStream()
-        out.write(("TOKEN " + token.trim() + "\n").toByteArray(Charsets.UTF_8))
-        out.flush()
-        val auth = s.getInputStream().bufferedReader(Charsets.UTF_8).readLine()
-        if (auth != "OK") {
-            s.close()
-            throw IllegalStateException(if (auth == "AUTH_FAILED") "本地桥接令牌错误" else "本地桥接认证失败：$auth")
+private data class ChatMessage(val id: Long, val text: String, val fromUser: Boolean)
+private class LocalAssistant(private val engine: Engine, private val conversation: Conversation) {
+    suspend fun ask(text: String, onChunk: (String) -> Unit) {
+        conversation.sendMessageAsync(text).collect { message ->
+            if (message.finishReason == null) {
+                val chunk = message.toString()
+                if (chunk.isNotBlank()) onChunk(chunk)
+            }
         }
-        writer = out.bufferedWriter(Charsets.UTF_8)
-        val thread = Thread { readLoop(s) }
-        thread.name = "gravity-acp-reader"
-        thread.isDaemon = true
-        thread.start()
-        onState("本机 ACP 通道已连接")
+    }
+    fun close() { try { conversation.close() } catch (_: Exception) {}; try { engine.close() } catch (_: Exception) {} }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun GravityPocketApp() {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val scope = rememberCoroutineScope()
+    var modelFile by remember { mutableStateOf<File?>(null) }
+    var assistant by remember { mutableStateOf<LocalAssistant?>(null) }
+    var loading by remember { mutableStateOf(false) }
+    var generating by remember { mutableStateOf(false) }
+    var status by remember { mutableStateOf("先导入本地模型。模型在手机运行，不需要 API Key 或云端中转。") }
+    var input by remember { mutableStateOf("") }
+    var codingMode by remember { mutableStateOf(true) }
+    val messages = remember { mutableStateListOf<ChatMessage>() }
+    var nextId by remember { mutableLongStateOf(1L) }
+
+    val modelPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri: Uri? ->
+        if (uri != null) {
+            loading = true
+            status = "正在导入模型文件…"
+            scope.launch {
+                try {
+                    val target = File(context.filesDir, "assistant-model.litertlm")
+                    withContext(Dispatchers.IO) {
+                        context.contentResolver.openInputStream(uri)?.use { input ->
+                            target.outputStream().use { output -> input.copyTo(output) }
+                        } ?: error("无法读取所选文件")
+                    }
+                    modelFile = target
+                    status = "模型已导入，点击「加载模型」"
+                } catch (e: Exception) {
+                    status = "导入失败：${e.message}"
+                } finally { loading = false }
+            }
+        }
     }
 
-    private fun readLoop(s: Socket) {
-        try {
-            val input = s.getInputStream().bufferedReader(Charsets.UTF_8)
-            while (!s.isClosed) {
-                val line = input.readLine() ?: break
-                if (line.isBlank()) continue
-                val msg = try { JSONObject(line) } catch (_: Exception) { continue }
-                if (msg.has("id") && (msg.has("result") || msg.has("error"))) {
-                    val id = msg.optInt("id", -1)
-                    pending.remove(id)?.complete(msg)
-                    continue
-                }
-                val method = msg.optString("method")
-                val params = msg.optJSONObject("params") ?: JSONObject()
-                if (method == "session/request_permission") {
-                    val options = mutableListOf<Pair<String, String>>()
-                    val arr = params.optJSONArray("options") ?: JSONArray()
-                    for (i in 0 until arr.length()) {
-                        val item = arr.optJSONObject(i) ?: continue
-                        options.add(item.optString("optionId") to item.optString("name", "允许"))
+    MaterialTheme(colorScheme = lightColorScheme(
+        primary = androidx.compose.ui.graphics.Color(0xFF176B5B),
+        secondary = androidx.compose.ui.graphics.Color(0xFF526B64),
+        background = androidx.compose.ui.graphics.Color(0xFFF7F8F6),
+        surface = androidx.compose.ui.graphics.Color(0xFFFFFFFF)
+    )) {
+        Scaffold(
+            topBar = {
+                TopAppBar(
+                    title = {
+                        Column {
+                            Text("Pocket AI", fontWeight = FontWeight.Bold)
+                            Text(if (assistant != null) "本地模型 · 已就绪" else "完全本地运行", style = MaterialTheme.typography.labelSmall)
+                        }
+                    },
+                    actions = {
+                        IconButton(onClick = { codingMode = !codingMode }) {
+                            Icon(Icons.Default.Code, contentDescription = "切换编程模式")
+                        }
+                        IconButton(onClick = {
+                            assistant?.close()
+                            assistant = null
+                            modelFile = null
+                            status = "请选择模型文件"
+                        }) { Icon(Icons.Default.Settings, contentDescription = "模型设置") }
                     }
-                    val reqId = msg.optInt("id", -1)
-                    onFeed(FeedItem("需要你审批", params.optJSONObject("toolCall")?.optString("title", "Agent 请求执行操作") ?: "Agent 请求执行操作", reqId, options))
-                    continue
-                }
-                if (method == "session/update") {
-                    val update = params.optJSONObject("update") ?: JSONObject()
-                    val kind = update.optString("sessionUpdate")
-                    when (kind) {
-                        "agent_message_chunk" -> {
-                            val text = update.optJSONObject("content")?.optString("text").orEmpty()
-                            if (text.isNotBlank()) onFeed(FeedItem("Antigravity", text))
+                )
+            },
+            bottomBar = {
+                Surface(tonalElevation = 3.dp) {
+                    Column(Modifier.fillMaxWidth().imePadding().padding(horizontal = 12.dp, vertical = 10.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedTextField(
+                                value = input, onValueChange = { input = it },
+                                modifier = Modifier.weight(1f), placeholder = { Text("给 AI 发消息…") },
+                                maxLines = 5, shape = RoundedCornerShape(24.dp)
+                            )
+                            FilledIconButton(
+                                enabled = assistant != null && !generating && input.isNotBlank(),
+                                onClick = {
+                                    val prompt = input.trim()
+                                    input = ""
+                                    messages.add(ChatMessage(nextId++, prompt, true))
+                                    messages.add(ChatMessage(nextId++, "", false))
+                                    generating = true
+                                    scope.launch {
+                                        try {
+                                            val system = if (codingMode) "你是手机本地编程助手。回答中文。先理解需求，再给出可执行、可验证的步骤；不要声称执行了实际上未执行的操作。当前版本没有自动访问用户文件或运行终端的权限。" else "你是一个有帮助、诚实的中文 AI 助手。"
+                                            assistant?.ask("$system\n\n用户：$prompt") { chunk ->
+                                                val last = messages.lastOrNull()
+                                                if (last != null && !last.fromUser) {
+                                                    val index = messages.lastIndex
+                                                    messages[index] = last.copy(text = last.text + chunk)
+                                                }
+                                            }
+                                        } catch (e: Exception) {
+                                            messages.add(ChatMessage(nextId++, "生成失败：${e.message}", false))
+                                            status = "推理错误：${e.message}"
+                                        } finally { generating = false }
+                                    }
+                                },
+                                shape = CircleShape
+                            ) { Icon(Icons.Default.ArrowUpward, contentDescription = "发送") }
                         }
-                        "tool_call", "tool_call_update" -> {
-                            val title = update.optString("title", update.optString("kind", "工具调用"))
-                            val status = update.optString("status")
-                            onFeed(FeedItem("Agent 工具活动 · $status", title))
-                        }
-                        "agent_thought_chunk" -> {
-                            val text = update.optJSONObject("content")?.optString("text").orEmpty()
-                            if (text.isNotBlank()) onFeed(FeedItem("Agent 思考", text))
-                        }
-                        "current_mode_update" -> onState("Agent 模式：${update.optString("currentModeId")}")
-                        else -> if (kind.isNotBlank()) onFeed(FeedItem(kind, update.toString()))
+                        Text(if (codingMode) "编程模式 · 模型在本机推理" else "普通对话 · 模型在本机推理", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
             }
-            onState("ACP 连接已断开")
-        } catch (e: Exception) {
-            onState("ACP 通道异常：${e.message ?: "未知错误"}")
-        } finally {
-            pending.values.forEach { it.completeExceptionally(IllegalStateException("ACP 已断开")) }
-            pending.clear()
-        }
-    }
-
-    @Synchronized
-    private fun send(json: JSONObject) {
-        val w = writer ?: throw IllegalStateException("尚未连接 ACP")
-        w.write(json.toString())
-        w.newLine()
-        w.flush()
-    }
-
-    fun request(method: String, params: JSONObject): JSONObject {
-        val id = sequence.getAndIncrement()
-        val future = CompletableFuture<JSONObject>()
-        pending[id] = future
-        send(JSONObject().put("jsonrpc", "2.0").put("id", id).put("method", method).put("params", params))
-        val response = future.get()
-        if (response.has("error")) {
-            val err = response.optJSONObject("error")
-            throw IllegalStateException(err?.optString("message") ?: response.toString())
-        }
-        return response.optJSONObject("result") ?: JSONObject()
-    }
-
-    fun initializeAndCreateSession(workspace: String) {
-        request("initialize", JSONObject()
-            .put("protocolVersion", 1)
-            .put("clientInfo", JSONObject().put("name", "GravityPocket").put("version", "0.2.1"))
-            .put("clientCapabilities", JSONObject()))
-        send(JSONObject().put("jsonrpc", "2.0").put("method", "notifications/initialized").put("params", JSONObject()))
-        val result = request("session/new", JSONObject()
-            .put("cwd", workspace)
-            .put("mcpServers", JSONArray()))
-        sessionId = result.optString("sessionId").takeIf { it.isNotBlank() }
-            ?: throw IllegalStateException("ACP 未返回 sessionId：$result")
-        onState("已创建 Antigravity 会话")
-    }
-
-    fun prompt(text: String) {
-        val sid = sessionId ?: throw IllegalStateException("请先创建会话")
-        request("session/prompt", JSONObject()
-            .put("sessionId", sid)
-            .put("prompt", JSONArray().put(JSONObject().put("type", "text").put("text", text))))
-    }
-
-    fun answerPermission(requestId: Int, optionId: String?) {
-        val outcome = if (optionId == null) JSONObject().put("outcome", "cancelled")
-            else JSONObject().put("outcome", "selected").put("optionId", optionId)
-        send(JSONObject().put("jsonrpc", "2.0").put("id", requestId).put("result", JSONObject().put("outcome", outcome)))
-    }
-
-    fun close() {
-        try { socket?.close() } catch (_: Exception) {}
-        socket = null
-        writer = null
-    }
-}
-
-@Composable
-private fun GravityPocketScreen() {
-    var host by remember { mutableStateOf("127.0.0.1") }
-    var port by remember { mutableStateOf("8765") }
-    var token by remember { mutableStateOf("") }
-    var workspace by remember { mutableStateOf("/data/data/com.termux/files/home") }
-    var prompt by remember { mutableStateOf("") }
-    var status by remember { mutableStateOf("未连接。请先在 Termux 启动本机 ACP 桥接脚本。") }
-    var busy by remember { mutableStateOf(false) }
-    var connected by remember { mutableStateOf(false) }
-    val feed = remember { mutableStateListOf<FeedItem>() }
-    var client by remember { mutableStateOf<AcpClient?>(null) }
-    val scope = rememberCoroutineScope()
-
-    MaterialTheme {
-        Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-            Column(
-                Modifier.fillMaxSize().imePadding().padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Text("GRAVITY POCKET", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
-                Text("Antigravity 原生 ACP 手机客户端", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-                Text("Agent 运行在本机 Termux，Android 只负责 ACP 界面。没有云端中转、远程桌面或 Gemini API Key。", style = MaterialTheme.typography.bodySmall)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(host, { host = it }, Modifier.weight(1f), label = { Text("本机地址") }, singleLine = true)
-                    OutlinedTextField(port, { port = it }, Modifier.width(100.dp), label = { Text("端口") }, singleLine = true)
-                }
-                OutlinedTextField(token, { token = it }, Modifier.fillMaxWidth(), label = { Text("Termux 一次性令牌") }, visualTransformation = PasswordVisualTransformation(), singleLine = true)
-                OutlinedTextField(workspace, { workspace = it }, Modifier.fillMaxWidth(), label = { Text("项目绝对路径") }, singleLine = true)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(enabled = !busy && !connected && token.isNotBlank(), onClick = {
-                        busy = true
-                        status = "正在连接本机 ACP…"
-                        scope.launch {
-                            try {
-                                val c = AcpClient({ item -> feed.add(item) }, { s -> status = s })
-                                withContext(Dispatchers.IO) { c.connect(host.trim(), port.toInt(), token) }
-                                withContext(Dispatchers.IO) { c.initializeAndCreateSession(workspace.trim()) }
-                                client = c
-                                connected = true
-                                status = "已连接 Antigravity Agent"
-                            } catch (e: Exception) {
-                                status = "连接失败：${e.message}"
-                            } finally { busy = false }
+        ) { padding ->
+            Column(Modifier.fillMaxSize().padding(padding)) {
+                if (assistant == null) {
+                    Column(Modifier.fillMaxWidth().weight(1f).padding(24.dp), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
+                        Surface(shape = CircleShape, color = MaterialTheme.colorScheme.primaryContainer, modifier = Modifier.size(76.dp)) {
+                            Box(contentAlignment = Alignment.Center) { Icon(Icons.Default.Code, null, modifier = Modifier.size(38.dp), tint = MaterialTheme.colorScheme.primary) }
                         }
-                    }) { Text(if (busy) "连接中…" else "连接并新建会话") }
-                    OutlinedButton(enabled = connected, onClick = {
-                        client?.close()
-                        client = null
-                        connected = false
-                        status = "已断开"
-                    }) { Text("断开") }
-                }
-                Text(status, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
-                HorizontalDivider()
-                LazyColumn(Modifier.weight(1f).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    items(feed) { item ->
-                        Card(Modifier.fillMaxWidth()) {
-                            Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Text(item.title, fontWeight = FontWeight.Bold)
-                                Text(item.body)
-                                if (item.permissionId != null) {
-                                    Text("这是 Agent 的实际工具权限请求。只批准你看得懂且信任的操作。", style = MaterialTheme.typography.labelSmall)
-                                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                        item.permissionOptions.forEach { (id, label) ->
-                                            Button(onClick = {
-                                                client?.answerPermission(item.permissionId, id)
-                                                feed.remove(item)
-                                            }) { Text(label.ifBlank { "允许" }) }
-                                        }
-                                        OutlinedButton(onClick = {
-                                            client?.answerPermission(item.permissionId, null)
-                                            feed.remove(item)
-                                        }) { Text("拒绝") }
+                        Spacer(Modifier.height(18.dp))
+                        Text("你的私人本地 AI", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+                        Spacer(Modifier.height(8.dp))
+                        Text("像 ChatGPT 一样对话，但模型直接在手机运行。无需账号、API Key、Termux 或服务器。", style = MaterialTheme.typography.bodyMedium)
+                        Spacer(Modifier.height(18.dp))
+                        Button(enabled = !loading, onClick = { modelPicker.launch(arrayOf("*/*")) }) {
+                            Icon(Icons.Default.Add, null)
+                            Spacer(Modifier.width(6.dp))
+                            Text("导入 .litertlm 模型")
+                        }
+                        Spacer(Modifier.height(10.dp))
+                        OutlinedButton(enabled = modelFile != null && !loading, onClick = {
+                            loading = true
+                            status = "正在加载本地模型，首次可能需要几十秒…"
+                            scope.launch {
+                                try {
+                                    val file = modelFile ?: error("请先导入模型")
+                                    val engine = withContext(Dispatchers.IO) {
+                                        Engine(EngineConfig(modelPath = file.absolutePath, backend = Backend.CPU(), cacheDir = context.cacheDir.absolutePath)).also { it.initialize() }
                                     }
+                                    val conversation = engine.createConversation(ConversationConfig(
+                                        systemInstruction = com.google.ai.edge.litertlm.Contents.of(if (codingMode) "你是手机本地编程助手。使用中文，诚实说明能力边界。" else "你是一个有帮助、诚实的中文 AI 助手。")
+                                    ))
+                                    assistant = LocalAssistant(engine, conversation)
+                                    status = "本地模型已就绪"
+                                    messages.add(ChatMessage(nextId++, "你好！我是运行在你手机上的本地 AI。你可以直接开始对话。", false))
+                                } catch (e: Exception) { status = "模型加载失败：${e.message}" }
+                                finally { loading = false }
+                            }
+                        }) { Text("加载模型") }
+                        Spacer(Modifier.height(14.dp))
+                        Text(status, style = MaterialTheme.typography.bodySmall)
+                        Spacer(Modifier.height(18.dp))
+                        Text("推荐起步模型：Gemma 3 1B INT4（约 584 MB，需接受 Gemma 使用条款）。", style = MaterialTheme.typography.bodySmall)
+                        TextButton(onClick = {
+                            val intent = Intent(Intent.ACTION_VIEW, Uri.parse("https://huggingface.co/litert-community/Gemma3-1B-IT"))
+                            context.startActivity(intent)
+                        }) { Text("打开模型下载页") }
+                    }
+                } else {
+                    LazyColumn(
+                        modifier = Modifier.fillMaxSize().weight(1f).padding(horizontal = 12.dp),
+                        contentPadding = PaddingValues(vertical = 16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        items(messages, key = { it.id }) { message ->
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = if (message.fromUser) Arrangement.End else Arrangement.Start) {
+                                Surface(
+                                    color = if (message.fromUser) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface,
+                                    shape = RoundedCornerShape(18.dp),
+                                    tonalElevation = 1.dp,
+                                    modifier = Modifier.widthIn(max = 320.dp)
+                                ) {
+                                    Text(message.text.ifBlank { if (generating) "正在思考…" else "" }, Modifier.padding(14.dp), style = MaterialTheme.typography.bodyMedium)
                                 }
                             }
                         }
                     }
+                    Text(status, Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
-                OutlinedTextField(
-                    value = prompt, onValueChange = { prompt = it },
-                    modifier = Modifier.fillMaxWidth(), minLines = 2,
-                    label = { Text("给 Antigravity 下达编程任务") }
-                )
-                Button(
-                    enabled = connected && !busy && prompt.isNotBlank(),
-                    modifier = Modifier.fillMaxWidth(),
-                    onClick = {
-                        val task = prompt.trim()
-                        prompt = ""
-                        busy = true
-                        feed.add(FeedItem("你", task))
-                        scope.launch {
-                            try { withContext(Dispatchers.IO) { client?.prompt(task) } }
-                            catch (e: Exception) { status = "发送失败：${e.message}" }
-                            finally { busy = false }
-                        }
-                    }
-                ) { Text(if (busy) "处理中…" else "发送给 Antigravity") }
-                Text("首次配置：安装 Termux → 安装官方 agy CLI → agy acp --login → 启动 README-ACP.md 中的本地桥接命令。", style = MaterialTheme.typography.labelSmall)
+                if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
             }
         }
     }
