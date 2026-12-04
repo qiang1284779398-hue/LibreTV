@@ -46,10 +46,30 @@ jobs:
           $sevenZip = Get-Command 7z.exe -ErrorAction SilentlyContinue
           if ($sevenZip) {
             & $sevenZip.Source l -slt $installer 2>&1 | Out-File -Encoding UTF8 (Join-Path $out 'archive-listing.txt')
-            if ($LASTEXITCODE -ne 0) { '7-Zip could not list this installer format.' | Add-Content (Join-Path $out 'archive-listing.txt') }
-          } else { '7-Zip unavailable; archive listing skipped.' | Set-Content -Encoding UTF8 (Join-Path $out 'archive-listing.txt') }
+            if ($LASTEXITCODE -ne 0) { throw '7-Zip could not list the official installer.' }
+            # The NSIS wrapper contains the actual app payload as app-64.7z.
+            $wrapper = Join-Path $env:RUNNER_TEMP 'antigravity-wrapper'
+            $payload = Join-Path $env:RUNNER_TEMP 'antigravity-payload'
+            New-Item -ItemType Directory -Force -Path $wrapper,$payload | Out-Null
+            & $sevenZip.Source x $installer '-o'"$wrapper" '-y' '$PLUGINSDIR/app-64.7z' | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw 'Could not extract the nested app-64.7z from the NSIS wrapper.' }
+            $nested = Join-Path $wrapper '$PLUGINSDIR/app-64.7z'
+            if (-not (Test-Path $nested)) { throw 'Nested app-64.7z was not found after extraction.' }
+            & $sevenZip.Source l -slt $nested 2>&1 | Out-File -Encoding UTF8 (Join-Path $out 'payload-listing.txt')
+            if ($LASTEXITCODE -ne 0) { throw 'Could not list the nested app payload.' }
+            & $sevenZip.Source x $nested '-o'"$payload" '-y' | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw 'Could not extract the nested app payload.' }
+            Get-ChildItem $payload -Recurse -File | ForEach-Object {
+              [PSCustomObject]@{ path=$_.FullName.Substring($payload.Length+1); size=$_.Length; extension=$_.Extension }
+            } | ConvertTo-Json -Depth 3 | Set-Content -Encoding UTF8 (Join-Path $out 'payload-file-inventory.json')
+            $markers = Get-ChildItem $payload -Recurse -File | Where-Object {
+              $_.Name -match '(^|\\.)(asar|pak|dll|node|exe|json)$|resources|manifest'
+            } | Select-Object -ExpandProperty FullName | ForEach-Object { $_.Substring($payload.Length+1) }
+            $markers | Set-Content -Encoding UTF8 (Join-Path $out 'runtime-candidate-files.txt')
+            Remove-Item $wrapper,$payload -Recurse -Force
+          } else { throw '7-Zip unavailable; refusing to claim payload analysis succeeded.' }
           python "$root/audit_installer.py" "$installer" --out "$out"
-          # Never include the downloaded installer in the uploaded artifact.
+          # Never include the downloaded installer or extracted app binaries in the artifact.
           Remove-Item $installer -Force
           Copy-Item "$root/README.md" (Join-Path $out 'README.md')
 
