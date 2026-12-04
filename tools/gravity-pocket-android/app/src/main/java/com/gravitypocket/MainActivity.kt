@@ -91,7 +91,7 @@ private fun GravityPocketScreen() {
                         scope.launch {
                             try {
                                 val answer = withContext(Dispatchers.IO) {
-                                    callGemini(key, lines.filter { !it.user || it.text != question }.toList(), question)
+                                    callGemini(key, lines.toList())
                                 }
                                 lines.add(ChatLine(false, answer))
                             } catch (e: Exception) {
@@ -108,7 +108,7 @@ private fun GravityPocketScreen() {
     }
 }
 
-private fun callGemini(key: String, history: List<ChatLine>, latest: String): String {
+private fun callGemini(key: String, history: List<ChatLine>): String {
     val contents = JSONArray()
     history.forEach { line ->
         val text = line.text
@@ -118,8 +118,6 @@ private fun callGemini(key: String, history: List<ChatLine>, latest: String): St
                 .put("parts", JSONArray().put(JSONObject().put("text", text))))
         }
     }
-    contents.put(JSONObject().put("role", "user")
-        .put("parts", JSONArray().put(JSONObject().put("text", latest))))
     val body = JSONObject().put("contents", contents)
         .put("generationConfig", JSONObject().put("temperature", 0.4).put("maxOutputTokens", 4096))
     val url = URL("${API_BASE}${MODEL}:generateContent?key=${key}")
