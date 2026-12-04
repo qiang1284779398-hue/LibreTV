@@ -2,6 +2,10 @@ name: Antigravity installer audit
 
 on:
   workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/antigravity-audit.yml'
+      - 'tools/antigravity-mobile-audit/**'
 
 permissions:
   contents: read
