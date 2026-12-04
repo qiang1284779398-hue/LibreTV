@@ -1,4 +1,4 @@
-name: Build Pocket AI Android APK
+name: Build Gravity Pocket ACP Android APK
 
 on:
   workflow_dispatch:
