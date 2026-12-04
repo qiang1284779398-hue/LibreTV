@@ -64,3 +64,6 @@ The Android screen now speaks ACP JSON-RPC to the authenticated local bridge. It
 
 
 Build note: Android SDK packages are installed as separate comma-delimited entries by the Actions workflow.
+
+
+The current workflow installs SDK packages using explicit sdkmanager arguments to avoid the action input parsing issue.
