@@ -49,6 +49,8 @@ jobs:
             if ($LASTEXITCODE -ne 0) { '7-Zip could not list this installer format.' | Add-Content (Join-Path $out 'archive-listing.txt') }
           } else { '7-Zip unavailable; archive listing skipped.' | Set-Content -Encoding UTF8 (Join-Path $out 'archive-listing.txt') }
           python "$root/audit_installer.py" "$installer" --out "$out"
+          # Never include the downloaded installer in the uploaded artifact.
+          Remove-Item $installer -Force
           Copy-Item "$root/README.md" (Join-Path $out 'README.md')
 
       - name: Upload report only (installer excluded)
