@@ -1,0 +1,1 @@
+Trigger file for the Antigravity installer audit workflow. The workflow downloads only from Google's official Antigravity download page and uploads analysis reports, never the installer binary.
