@@ -31,7 +31,16 @@ jobs:
           fi
           test -x "$SDKMANAGER"
           yes | "$SDKMANAGER" --licenses
-          "$SDKMANAGER" "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+          "$SDKMANAGER" "platform-tools" "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
+      - name: Compile Android-native process probe
+        working-directory: tools/gravity-pocket-android/app/src/main
+        run: |
+          NDK="$ANDROID_HOME/ndk/27.2.12479018"
+          CC="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang"
+          test -x "$CC"
+          mkdir -p jniLibs/arm64-v8a
+          "$CC" -O2 -fPIE -pie native-probe.c -o jniLibs/arm64-v8a/libagyprobe.so
+          file jniLibs/arm64-v8a/libagyprobe.so
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
