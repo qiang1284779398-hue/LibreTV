@@ -61,3 +61,6 @@ The GitHub Actions workflow builds a debug APK and uploads the raw `app-debug.ap
 ## Current implementation status
 
 The Android screen now speaks ACP JSON-RPC to the authenticated local bridge. It initializes the ACP connection, creates a workspace session, streams agent text/tool activity, and exposes permission option buttons. The APK build is being validated in GitHub Actions.
+
+
+Build note: Android SDK packages are installed as separate comma-delimited entries by the Actions workflow.
