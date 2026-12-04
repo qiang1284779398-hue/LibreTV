@@ -56,3 +56,8 @@ Tap Connect. Then create a session and send a task.
 ## Build
 
 The GitHub Actions workflow builds a debug APK and uploads the raw `app-debug.apk` as the `gravity-pocket-app-debug` artifact.
+
+
+## Current implementation status
+
+The Android screen now speaks ACP JSON-RPC to the authenticated local bridge. It initializes the ACP connection, creates a workspace session, streams agent text/tool activity, and exposes permission option buttons. The APK build is being validated in GitHub Actions.
