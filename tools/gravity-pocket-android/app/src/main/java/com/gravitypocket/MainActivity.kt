@@ -154,8 +154,9 @@ private class AcpClient(
     fun initializeAndCreateSession(workspace: String) {
         request("initialize", JSONObject()
             .put("protocolVersion", 1)
-            .put("clientInfo", JSONObject().put("name", "GravityPocket").put("version", "0.2.0"))
+            .put("clientInfo", JSONObject().put("name", "GravityPocket").put("version", "0.2.1"))
             .put("clientCapabilities", JSONObject()))
+        send(JSONObject().put("jsonrpc", "2.0").put("method", "notifications/initialized").put("params", JSONObject()))
         val result = request("session/new", JSONObject()
             .put("cwd", workspace)
             .put("mcpServers", JSONArray()))
