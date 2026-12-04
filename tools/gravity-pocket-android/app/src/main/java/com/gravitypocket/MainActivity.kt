@@ -1,6 +1,8 @@
 package com.gravitypocket
 
 import android.os.Bundle
+import android.content.Context
+import java.io.File
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.layout.*
@@ -9,6 +11,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
@@ -23,6 +26,21 @@ import java.net.Socket
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
+
+private fun runPackagedNativeProbe(context: Context): String {
+    val executable = File(context.applicationInfo.nativeLibraryDir, "libagyprobe.so")
+    if (!executable.exists()) return "原生进程测试失败：APK 内未找到测试程序"
+    return try {
+        val process = ProcessBuilder(executable.absolutePath, "android-app-sandbox")
+            .redirectErrorStream(true)
+            .start()
+        val output = process.inputStream.bufferedReader().use { it.readText() }.trim()
+        val exitCode = process.waitFor()
+        "退出码：$exitCode\n$output"
+    } catch (e: Exception) {
+        "启动失败：${e.javaClass.simpleName}: ${e.message}"
+    }
+}
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -198,6 +216,8 @@ private fun GravityPocketScreen() {
     val feed = remember { mutableStateListOf<FeedItem>() }
     var client by remember { mutableStateOf<AcpClient?>(null) }
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+    var nativeProbe by remember { mutableStateOf("尚未测试 APK 内原生进程启动能力") }
 
     MaterialTheme {
         Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
@@ -207,7 +227,16 @@ private fun GravityPocketScreen() {
             ) {
                 Text("GRAVITY POCKET", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
                 Text("Antigravity 原生 ACP 手机客户端", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-                Text("Agent 运行在本机 Termux，Android 只负责 ACP 界面。没有云端中转、远程桌面或 Gemini API Key。", style = MaterialTheme.typography.bodySmall)
+                Text("当前为 ACP 桥接原型。先验证 Android APK 能否直接启动自己打包的原生进程；这不代表 Antigravity CLI 已经能独立运行。", style = MaterialTheme.typography.bodySmall)
+                OutlinedButton(enabled = !busy, onClick = {
+                    busy = true
+                    nativeProbe = "正在测试 APK 内原生进程……"
+                    scope.launch {
+                        nativeProbe = withContext(Dispatchers.IO) { runPackagedNativeProbe(context) }
+                        busy = false
+                    }
+                }) { Text("测试 APK 内原生进程") }
+                Text(nativeProbe, style = MaterialTheme.typography.labelSmall)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(host, { host = it }, Modifier.weight(1f), label = { Text("本机地址") }, singleLine = true)
                     OutlinedTextField(port, { port = it }, Modifier.width(100.dp), label = { Text("端口") }, singleLine = true)
