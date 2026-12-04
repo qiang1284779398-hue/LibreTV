@@ -67,3 +67,6 @@ Build note: Android SDK packages are installed as separate comma-delimited entri
 
 
 The current workflow installs SDK packages using explicit sdkmanager arguments to avoid the action input parsing issue.
+
+
+Build pipeline update: SDK setup no longer uses the failing setup-android package parser; it installs the required Android 35 SDK components directly with sdkmanager.
