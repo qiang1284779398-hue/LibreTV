@@ -1,0 +1,56 @@
+name: Antigravity installer audit
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  inspect:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Resolve official Windows x64 download and inspect installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:GITHUB_WORKSPACE 'tools/antigravity-mobile-audit'
+          $out = Join-Path $env:RUNNER_TEMP 'antigravity-audit'
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          $pageUrl = 'https://antigravity.google/download'
+          $response = Invoke-WebRequest -Uri $pageUrl -Headers @{ 'User-Agent' = 'Mozilla/5.0' }
+          $downloadUrl = $null
+          foreach ($m in [regex]::Matches($response.Content, '(?is)<a\b[^>]*href=["'']([^"'']+)["''][^>]*>(.*?)</a>')) {
+            $label = [regex]::Replace($m.Groups[2].Value, '<[^>]+>', ' ')
+            $label = [System.Net.WebUtility]::HtmlDecode($label).Trim()
+            $href = [System.Net.WebUtility]::HtmlDecode($m.Groups[1].Value)
+            if ($label -match 'Download\s+for\s+x64' -and $href -match '^https://storage\.googleapis\.com/') { $downloadUrl = $href; break }
+          }
+          if (-not $downloadUrl) { throw 'Could not resolve the official Windows x64 Antigravity App link. No third-party mirror will be used.' }
+          $installer = Join-Path $out 'Antigravity-x64.exe'
+          Invoke-WebRequest -Uri $downloadUrl -OutFile $installer
+          $item = Get-Item $installer
+          if ($item.Length -lt 1MB) { throw "Downloaded file is unexpectedly small: $($item.Length) bytes" }
+          $hash = (Get-FileHash -Algorithm SHA256 $installer).Hash
+          $sig = Get-AuthenticodeSignature $installer
+          $version = if ($downloadUrl -match '/([^/]+)/windows-x64/') { $Matches[1] } else { 'unknown' }
+          @("Official page: $pageUrl", "Resolved installer URL: $downloadUrl", "Version/build path: $version", "File: $($item.Name)", "Size bytes: $($item.Length)", "SHA256: $hash", "Authenticode status: $($sig.Status)", "Signer: $(if ($sig.SignerCertificate) { $sig.SignerCertificate.Subject } else { 'none' })") | Set-Content -Encoding UTF8 (Join-Path $out 'download-metadata.txt')
+          $sevenZip = Get-Command 7z.exe -ErrorAction SilentlyContinue
+          if ($sevenZip) {
+            & $sevenZip.Source l -slt $installer 2>&1 | Out-File -Encoding UTF8 (Join-Path $out 'archive-listing.txt')
+            if ($LASTEXITCODE -ne 0) { '7-Zip could not list this installer format.' | Add-Content (Join-Path $out 'archive-listing.txt') }
+          } else { '7-Zip unavailable; archive listing skipped.' | Set-Content -Encoding UTF8 (Join-Path $out 'archive-listing.txt') }
+          python "$root/audit_installer.py" "$installer" --out "$out"
+          Copy-Item "$root/README.md" (Join-Path $out 'README.md')
+
+      - name: Upload report only (installer excluded)
+        uses: actions/upload-artifact@v4
+        with:
+          name: antigravity-audit-report
+          path: ${{ runner.temp }}/antigravity-audit/
+          if-no-files-found: error
+          retention-days: 14
